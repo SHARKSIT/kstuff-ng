@@ -16,8 +16,22 @@ static uint64_t s_auth_info_for_exec_ps4[17] = {0x3100000000000001, 0x2000038000
 
 enum { SELF_BLOCK_SIZE = 16384 };
 
-static void copy_decrypted_self_blocks(char* dmem, const uint64_t* src, const uint64_t* dst, uint32_t count)
+static int copy_decrypted_self_blocks(char* dmem, const uint64_t* src, const uint64_t* dst,
+                                      uint64_t src_list, uint64_t dst_list, uint32_t count)
 {
+    uint64_t list_size = (uint64_t)count * sizeof(uint64_t);
+    for(uint32_t i = 0; i < count; i++)
+    {
+        if(!uelf_dmem_range_valid(src[i], SELF_BLOCK_SIZE) ||
+           !uelf_dmem_range_valid(dst[i], SELF_BLOCK_SIZE))
+            return -1;
+        /* Copying a block must not change descriptors needed by later blocks. */
+        uint64_t dst_end = dst[i] + SELF_BLOCK_SIZE;
+        if((dst[i] < src_list + list_size && src_list < dst_end) ||
+           (dst[i] < dst_list + list_size && dst_list < dst_end))
+            return -1;
+    }
+
     for(uint32_t i = 0; i < count;)
     {
         uint64_t run_src = src[i];
@@ -45,9 +59,10 @@ static void copy_decrypted_self_blocks(char* dmem, const uint64_t* src, const ui
             run_size += SELF_BLOCK_SIZE;
         }
 
-        memcpy(dmem + run_dst, dmem + run_src, run_size);
+        memmove(dmem + run_dst, dmem + run_src, run_size);
         i++;
     }
+    return 0;
 }
 
 struct fself_header_info
@@ -361,7 +376,13 @@ int try_handle_fself_mailbox(uint64_t* regs, uint64_t lr)
             uint64_t request[8];
             if(copy_from_kernel(request, regs[RDX], sizeof(request)))
                 RETURN_FSELF_MAILBOX(0);
-            memcpy(DMEM+request[1], DMEM+request[2], (uint32_t)request[6]);
+            uint32_t size = (uint32_t)request[6];
+            if(size &&
+               (!uelf_dmem_range_valid(request[1], size) ||
+                !uelf_dmem_range_valid(request[2], size)))
+                RETURN_FSELF_MAILBOX(0);
+            if(size)
+                memmove(DMEM+request[1], DMEM+request[2], size);
             regs[RSP] += sizeof(uint64_t);
             regs[RIP] = lr;
             regs[RAX] = 0;
@@ -391,9 +412,20 @@ int try_handle_fself_mailbox(uint64_t* regs, uint64_t lr)
             uint64_t request[8];
             if(copy_from_kernel(request, regs[RDX], sizeof(request)))
                 RETURN_FSELF_MAILBOX(0);
-            uint64_t* src = (uint64_t*)(DMEM + request[1]);
-            uint64_t* dst = (uint64_t*)(DMEM + request[2]);
-            copy_decrypted_self_blocks(DMEM, src, dst, request[5]);
+            uint32_t count = (uint32_t)request[5];
+            uint64_t list_size = (uint64_t)count * sizeof(uint64_t);
+            if(count &&
+               (!uelf_dmem_range_valid(request[1], list_size) ||
+                !uelf_dmem_range_valid(request[2], list_size)))
+                RETURN_FSELF_MAILBOX(0);
+            if(count)
+            {
+                uint64_t* src = (uint64_t*)(DMEM + request[1]);
+                uint64_t* dst = (uint64_t*)(DMEM + request[2]);
+                if(copy_decrypted_self_blocks(DMEM, src, dst, request[1], request[2],
+                                              count))
+                    RETURN_FSELF_MAILBOX(0);
+            }
             regs[RSP] += sizeof(uint64_t);
             regs[RIP] = lr;
             regs[RAX] = 0;

@@ -23,9 +23,6 @@ struct fpkg_bootstrap_worker_result;
 int a53_transport_write_memory_on_core(enum a53_core_lane lane,
                                        uint64_t address, const void *source,
                                        uint32_t size);
-int a53_transport_write_memory_pair_on_core(
-    enum a53_core_lane lane, const uint64_t addresses[2],
-    const void *const sources[2], const uint32_t sizes[2]);
 int a53_transport_msgbuf_wait_quiet(void);
 /* -2 means preflight rejected the request before changing A53 state. */
 int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
@@ -33,8 +30,6 @@ int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
                                    uint32_t read_size);
 int a53_transport_msgbuf_read_window(uint32_t firmware, uint64_t address,
                                      void *out, uint32_t size);
-int a53_transport_msgbuf_core0_cache_sync_quiet(uint32_t firmware);
-int a53_transport_msgbuf_core1_cache_sync_quiet(uint32_t firmware);
 int a53_transport_msgbuf_publish_data(uint32_t firmware, uint64_t data_pa,
                                       const void *source, uint32_t size);
 /* 0: worker confirmed; 1: both lanes returned stock GET_BACKTRACE;

@@ -9,6 +9,27 @@ _Static_assert(FPKG_BOOTSTRAP_COUNT == FPKG_BOOTSTRAP_RECORD_COUNT,
                "bootstrap record count");
 _Static_assert(sizeof(struct fpkg_bootstrap_record) == 16,
                "bootstrap record ABI");
+
+static unsigned g_success_cycle;
+static unsigned g_success_lane;
+
+void fpkg_bootstrap_reset_success(void) {
+    g_success_cycle = 0;
+    g_success_lane = 0;
+}
+
+void fpkg_bootstrap_record_success(unsigned cycle, unsigned lane) {
+    g_success_cycle = cycle;
+    g_success_lane = lane;
+}
+
+int fpkg_bootstrap_get_success(unsigned *cycle, unsigned *lane) {
+    if (!g_success_cycle || !cycle || !lane)
+        return 0;
+    *cycle = g_success_cycle;
+    *lane = g_success_lane;
+    return 1;
+}
 _Static_assert(sizeof(struct fpkg_bootstrap_deci_plan) ==
                    FPKG_BOOTSTRAP_DECI_RESTORE_OFF &&
                sizeof(struct fpkg_bootstrap_deci_result) ==

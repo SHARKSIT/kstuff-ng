@@ -1525,7 +1525,7 @@ static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
                                  uint32_t write_count, int worker_invoke,
                                  uint32_t source_offset_override,
                                  int allow_response_timeout,
-                                 int clear_response, int quiet_probe) {
+                                  int clear_response) {
     uint64_t started = sceKernelReadTsc();
     uint64_t transaction = ++g_transactions;
     uint64_t original_auth = swap_auth(SYSCORE_AUTH_ID);
@@ -1556,9 +1556,6 @@ static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
          (far_write || !buffer_out || source_size ||
           write_count || worker_invoke)) ||
         (clear_response &&
-         (far_write || !buffer_out || source_size ||
-          write_count || worker_invoke)) ||
-        (quiet_probe &&
          (far_write || !buffer_out || source_size ||
           write_count || worker_invoke)) ||
         (write_count && (!write_arguments || write_count > 2 || far_write ||
@@ -1774,7 +1771,7 @@ static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
     }
     result = 0;
 out:
-    if (result < 0 && !quiet_probe) {
+    if (result < 0) {
         report_transport_failure("SDBGP", transaction, failure_stage,
                                  result, submitted, sequence, command,
                                  shadow);
@@ -1784,7 +1781,7 @@ out:
         uint32_t finish[2] = {8, 0};
         if (ioctl(fd, IOCTL_FINISH, finish) < 0) {
             klog_perror("kstuff-ng: fpkg: [!] SDBGP ioctl FINISH");
-            if (!submitted && !quiet_probe)
+            if (!submitted)
                 fpkg_notify_critical(
                     "[!] CRITICAL FPKG install error: SDBGP transaction #%lu "
                     "could not finish; mailbox cleanup is unconfirmed",
@@ -1794,7 +1791,7 @@ out:
             result = -1;
         }
     }
-    if (result < 0 && !failure_reported && !quiet_probe)
+    if (result < 0 && !failure_reported)
         report_transport_failure("SDBGP", transaction, failure_stage,
                                  result, submitted, sequence, command,
                                  shadow);
@@ -1818,7 +1815,7 @@ static int send_sdbgp_packet(void *request, uint32_t request_size,
     return send_sdbgp_packet_ex(request, request_size, source, source_size,
                                   core1, far_write, buffer_out,
                                   write_arguments, write_count, worker_invoke,
-                                  0, 0, 0, 0);
+                                   0, 0, 0);
 }
 
 static int write_items_on_core(enum a53_core_lane lane,
@@ -1885,14 +1882,6 @@ int a53_transport_write_memory_on_core(enum a53_core_lane lane,
                                        uint64_t address, const void *source,
                                        uint32_t size) {
     return write_items_on_core(lane, &address, &source, &size, 1);
-}
-
-int a53_transport_write_memory_pair_on_core(
-    enum a53_core_lane lane, const uint64_t addresses[2],
-    const void *const sources[2], const uint32_t sizes[2]) {
-    if (!addresses || !sources || !sizes)
-        return -1;
-    return write_items_on_core(lane, addresses, sources, sizes, 2);
 }
 
 static int msgbuf_read_mdsr_fields(uint64_t address, uint64_t *offset,
@@ -2138,124 +2127,6 @@ restore:
     }
     free(response);
     return result;
-}
-
-static int msgbuf_cache_sync_on_core(uint32_t firmware, int core1,
-                                     int quiet) {
-    /* The stock 11.60 READ_MEMORY handler cleans and invalidates D-cache
-     * before its source-range check. This behavior is not established here
-     * for every later firmware: status 0x20 proves a response, not cache
-     * maintenance. Table publication leaves READ_MEMORY available. */
-    struct {
-        uint32_t outer[0x40U / 4U];
-        struct deci5s_cmd_hdr header;
-        struct sdbgp_read_command command;
-        struct deci5s_mem_arg argument;
-    } packet;
-    _Static_assert(sizeof(packet) == 0xb8U,
-                   "GET_MSGBUF core1 cache-sync request ABI");
-    /* The 12+ READ_MEMORY whitelist excludes the EL3 dispatch table.
-     * VA 0x1000 is mapped executable code in the pinned 11.60+ images and
-     * lies inside the 12+ allowed range. Require a live 8-byte transfer. */
-    const uint64_t address = 0x1000ULL;
-    if (!msgbuf_firmware_supported(firmware))
-        return -1;
-    memset(&packet, 0, sizeof(packet));
-    packet.outer[0] = DECI5S_MAGIC;
-    packet.outer[1] = 0x28U;
-    packet.outer[2] = 0x28U;
-    packet.outer[0x30U / 4U] = 0x11U;
-    initialize_outer(&packet.header, sizeof(packet) - 0x40U, 1);
-    packet.command.common.self_size = sizeof(packet.command);
-    packet.command.common.total_size = sizeof(packet.command) +
-                                       sizeof(packet.argument);
-    packet.command.common.type = SDBGP_READ_MEMORY;
-    packet.command.n_args = 1;
-    packet.argument.self_size = sizeof(packet.argument);
-    packet.argument.access_size = access_size(address, 8);
-    packet.argument.mem_type = MEM_TYPE_PA_TO_EL3;
-    packet.argument.addr = address;
-    packet.argument.size = 8;
-    uint64_t buffer = 0;
-    void *request = core1 ? (void *)&packet :
-        (void *)&packet.header;
-    const size_t request_size = core1 ? sizeof(packet) :
-        sizeof(packet) - sizeof(packet.outer);
-    if (send_sdbgp_packet_ex(request, request_size, NULL, 0, core1, 0,
-                               &buffer, NULL, 0, 0, 0, 0, 1, quiet) != 0 ||
-        !buffer) {
-        if (!quiet)
-            klog_printf("kstuff-ng: fpkg: [!] READ_MEMORY core%d cache-sync command failed\n", core1);
-        return -2;
-    }
-    uint8_t raw[0x400];
-    const size_t response_off = request_size;
-    struct sdbgp_response_view view;
-    struct sdbgp_command command;
-    size_t command_off;
-    struct sdbgp_read_result result;
-    if (kernel_copyout(buffer, raw, sizeof(raw)) != 0) {
-        if (!quiet)
-            klog_printf("kstuff-ng: fpkg: [!] READ_MEMORY core%d cache-sync response copyout failed\n",
-                   core1);
-        return -1;
-    }
-    const char *invalid_stage = NULL;
-    if (locate_sdbgp_response(raw, sizeof(raw), response_off, 0, 1,
-                              &view) != 0)
-        invalid_stage = "envelope";
-    else if (find_response_command(raw, &view, 0, SDBGP_RES_READ_MEMORY,
-                                   &command_off, &command) != 0)
-        invalid_stage = "command";
-    else if (command.self_size > command.total_size ||
-             sizeof(result) > command.total_size - command.self_size ||
-             command_off + command.self_size + sizeof(result) >
-                 view.packet_end)
-        invalid_stage = "result bounds";
-    if (invalid_stage) {
-        if (!quiet)
-            klog_printf("kstuff-ng: fpkg: [!] READ_MEMORY core%d cache-sync response invalid: %s\n",
-                   core1, invalid_stage);
-        if (!quiet && strcmp(invalid_stage, "command") == 0) {
-            struct sdbgp_command observed;
-            memcpy(&observed, raw + view.commands_offset,
-                   sizeof(observed));
-            klog_printf("kstuff-ng: fpkg: [cache-sync] core%d response type=0x%08x expected=0x%08x\n",
-                   core1, observed.type, SDBGP_RES_READ_MEMORY);
-        }
-        return -1;
-    }
-    memcpy(&result, raw + command_off + command.self_size, sizeof(result));
-    if (result.self_size != sizeof(result) ||
-        result.access_and_type !=
-            (access_size(address, 8) | (MEM_TYPE_PA_TO_EL3 << 8)) ||
-        result.addr != address || result.requested != 8 ||
-        result.status != 0 || result.transferred != 8 ||
-        command_off + command.self_size + sizeof(result) + 8U >
-            command_off + command.total_size) {
-        if (!quiet)
-            klog_printf("kstuff-ng: fpkg: [!] READ_MEMORY core%d cache-sync result invalid: "
-                   "status=0x%x transferred=0x%llx addr=0x%llx\n",
-                   core1, result.status, (unsigned long long)result.transferred,
-                   (unsigned long long)result.addr);
-        return -1;
-    }
-    uint64_t value;
-    memcpy(&value, raw + command_off + command.self_size + sizeof(result),
-           sizeof(value));
-    if (!quiet)
-        klog_printf("kstuff-ng: fpkg: [cache-sync] core%d READ_MEMORY 0x%llx: status=0 "
-               "transferred=8 value=0x%016llx\n", core1,
-               (unsigned long long)address, (unsigned long long)value);
-    return 0;
-}
-
-int a53_transport_msgbuf_core0_cache_sync_quiet(uint32_t firmware) {
-    return msgbuf_cache_sync_on_core(firmware, 0, 1);
-}
-
-int a53_transport_msgbuf_core1_cache_sync_quiet(uint32_t firmware) {
-    return msgbuf_cache_sync_on_core(firmware, 1, 1);
 }
 
 int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
@@ -2536,7 +2407,7 @@ static int msgbuf_publish_data_on_lane(uint32_t firmware, uint64_t data_pa,
                                     sizeof(publication) -
                                         (lane1 ? 0U : WRAPPER_SIZE),
                                     source, size, lane1, 1, NULL, NULL, 0, 0,
-                                    0x10000U, 0, 0, 0);
+                                    0x10000U, 0, 0);
 restore:
     if (msgbuf_mdsr_restore(&mdsr, source_pa) != 0) {
         fpkg_notify_critical("[!] CRITICAL FPKG install error: GET_MSGBUF data "
@@ -2652,7 +2523,7 @@ static int invoke_backtrace_on_core(
     uint64_t buffer = 0;
     const int sent = send_sdbgp_packet_ex(
         request, request_size, NULL, 0, core1, 0, &buffer,
-        NULL, 0, write_backend && core1, 0, !write_backend, !core1, 0);
+        NULL, 0, write_backend && core1, 0, !write_backend, !core1);
     const int decoded = sent == 0 ?
         read_worker_deci_result(buffer, request_size, nonce, out) : -1;
     free(packet);

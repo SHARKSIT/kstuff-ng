@@ -70,6 +70,11 @@ int fpkg_bootstrap_result_valid(const struct fpkg_bootstrap_result *result,
                                uint32_t count,
                                enum fpkg_bootstrap_result_mode mode);
 
+/* One installation at a time is serialized by the FPKG manager. */
+void fpkg_bootstrap_reset_success(void);
+void fpkg_bootstrap_record_success(unsigned cycle, unsigned lane);
+int fpkg_bootstrap_get_success(unsigned *cycle, unsigned *lane);
+
 /* Match exact firmware/target fields in backend-specific profile arrays. */
 const void *fpkg_bootstrap_find_profile(const void *profiles, size_t count,
                                        size_t stride, size_t firmware_offset,

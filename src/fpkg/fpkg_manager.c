@@ -5,6 +5,7 @@
 #include "fpkg_patch.h"
 #include "fpkg_msgbuf_backend.h"
 #include "fpkg_write_backend.h"
+#include "fpkg_bootstrap_common.h"
 #include "libkernel_getpid.h"
 
 #include <errno.h>
@@ -19,6 +20,7 @@
 #include <ps5/kernel.h>
 
 #include "utils.h"
+#include "krw_lock.h"
 #include "../../include/fpkg-control.h"
 #include "../../include/fpkg-resume.h"
 #include "../../include/fpkg-firmware-profile.h"
@@ -487,7 +489,9 @@ static int prepare_suspend_contexts(struct power_monitor_state *monitor)
                    (unsigned long long)count, KSTUFF_FPKG_RESUME_MAX_CONTEXTS);
         return -1;
     }
+    kstuff_krw_lock();
     int preflight = arm_resume_shadow(monitor, count);
+    kstuff_krw_unlock();
     if(!preflight)
         return 0;
     if(preflight == 8)
@@ -667,10 +671,15 @@ static int run_install_locked(void)
 {
     int result;
 
+    fpkg_bootstrap_reset_success();
     fpkg_critical_notifications_reset();
+    /* A53 transport changes the process auth ID and uses the SDK's shared
+     * kernel R/W pipe. Keep ShellUI patching out until transport shutdown. */
+    kstuff_krw_lock();
     a53_transport_shutdown();
     result = install_patch();
     a53_transport_shutdown();
+    kstuff_krw_unlock();
     /* A transport may report an uncertain A53 state while returning a
      * generic failure. Never schedule another install after that. */
     if(result != FPKG_PATCH_SUCCESS && fpkg_has_critical_notification())
@@ -748,9 +757,19 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
             notify("FPKG patch installation failed. FPKG is disabled.");
         else
         {
-            if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
+            unsigned cycle, lane;
+            const int has_attempt = fpkg_bootstrap_get_success(&cycle, &lane);
+            if(has_attempt)
+            {
+                klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully (%u/%u).\n",
+                            cycle, lane);
+                notify("FPKG patch installed successfully (%u/%u).", cycle, lane);
+            }
+            else
+            {
                 klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
-            notify("FPKG patch installed successfully.");
+                notify("FPKG patch installed successfully.");
+            }
         }
     }
     pthread_mutex_unlock(&g_fpkg_mutex);
@@ -763,69 +782,6 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
     return result == 0 ? 0 : -1;
 }
 
-int fpkg_manager_install_initial(void)
-{
-    int result;
-
-    pthread_mutex_lock(&g_fpkg_mutex);
-    if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
-        klog_printf("kstuff-ng: fpkg: Installing FPKG patch. Please wait...\n");
-    notify("Installing FPKG patch. Please wait...");
-    result = run_install_locked();
-    pthread_mutex_unlock(&g_fpkg_mutex);
-    return result;
-}
-
-static int fpkg_manager_publish_initial_state(void)
-{
-    int installed;
-    uint64_t pattern = 0;
-
-    pthread_mutex_lock(&g_fpkg_mutex);
-    installed = g_patch_installed;
-    if(installed
-    && (g_power_monitor.event_flag < 0
-     || sceKernelPollEventFlag(g_power_monitor.event_flag,
-                               EVENT_FLAG_ALL_BITS,
-                               EVENT_FLAG_WAITMODE_OR, &pattern) < 0
-     || !system_state_allows_fpkg(system_state(pattern))))
-    {
-        /* Recheck immediately before publication: the state may have left
-         * WORKING since the flag was opened. */
-        g_patch_installed = 0;
-        installed = 0;
-        g_power_monitor.validation_required = 1;
-        a53_transport_shutdown();
-    }
-    const char *disabled_message = g_power_monitor.validation_required
-        ? "FPKG readiness is waiting for WORKING. FPKG is disabled."
-        : "FPKG patch installation failed. FPKG is disabled.";
-    if(publish_ready(installed))
-    {
-        g_patch_installed = 0;
-        g_power_monitor.gate_closed = 1;
-        g_power_monitor.patch_reuse = FPKG_PATCH_REUSE_NONE;
-        notify(installed
-             ? "FPKG patch installed, but readiness publication failed. FPKG is disabled."
-             : disabled_message);
-        pthread_mutex_unlock(&g_fpkg_mutex);
-        return -1;
-    }
-    g_power_monitor.gate_closed = !installed;
-    g_power_monitor.patch_reuse = installed ? FPKG_PATCH_REUSE_VERIFIED
-                                           : FPKG_PATCH_REUSE_NONE;
-    if(!installed)
-        notify("%s", disabled_message);
-    else
-    {
-        if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
-            klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
-        notify("FPKG patch installed successfully.");
-    }
-    pthread_mutex_unlock(&g_fpkg_mutex);
-    return installed ? 0 : -1;
-}
-
 static int fpkg_manager_suspend(void)
 {
     int result;
@@ -833,7 +789,9 @@ static int fpkg_manager_suspend(void)
     pthread_mutex_lock(&g_fpkg_mutex);
     g_patch_installed = 0;
     result = publish_ready(0);
+    kstuff_krw_lock();
     a53_transport_shutdown();
+    kstuff_krw_unlock();
     pthread_mutex_unlock(&g_fpkg_mutex);
     return result;
 }
@@ -926,9 +884,12 @@ static int restore_sleep_security_flag(struct power_monitor_state *monitor)
     if(!monitor->security_flag_restore_pending)
         return 0;
     uint32_t flags = 0;
-    if(kernel_get_secflags(&flags) ||
-       ((flags & FPKG_SLEEP_SECURITY_FLAG) == 0 &&
-        kernel_set_secflags(flags | FPKG_SLEEP_SECURITY_FLAG)))
+    kstuff_krw_lock();
+    int failed = kernel_get_secflags(&flags) ||
+                 ((flags & FPKG_SLEEP_SECURITY_FLAG) == 0 &&
+                  kernel_set_secflags(flags | FPKG_SLEEP_SECURITY_FLAG));
+    kstuff_krw_unlock();
+    if(failed)
     {
         klog_printf("kstuff-ng: fpkg-resume: [!] security_flags bit 0x04 restore failed; reboot required\n");
         return -1;
@@ -940,16 +901,29 @@ static int restore_sleep_security_flag(struct power_monitor_state *monitor)
 
 static int clear_sleep_security_flag(struct power_monitor_state *monitor)
 {
+    if(!KERNEL_ADDRESS_SECURITY_FLAGS)
+    {
+        klog_printf("kstuff-ng: fpkg-resume: [!] security_flags unavailable; denying suspend\n");
+        return -1;
+    }
     uint32_t flags = 0;
-    if(!KERNEL_ADDRESS_SECURITY_FLAGS || kernel_get_secflags(&flags))
+    int clear_failed = 0;
+    kstuff_krw_lock();
+    int read_failed = kernel_get_secflags(&flags);
+    if(!read_failed && (flags & FPKG_SLEEP_SECURITY_FLAG))
+    {
+        monitor->security_flag_restore_pending = 1;
+        clear_failed = kernel_set_secflags(flags & ~FPKG_SLEEP_SECURITY_FLAG);
+    }
+    kstuff_krw_unlock();
+    if(read_failed)
     {
         klog_printf("kstuff-ng: fpkg-resume: [!] security_flags unavailable; denying suspend\n");
         return -1;
     }
     if((flags & FPKG_SLEEP_SECURITY_FLAG) == 0)
         return 0;
-    monitor->security_flag_restore_pending = 1;
-    if(kernel_set_secflags(flags & ~FPKG_SLEEP_SECURITY_FLAG))
+    if(clear_failed)
     {
         klog_printf("kstuff-ng: fpkg-resume: [!] security_flags bit 0x04 clear failed; denying suspend\n");
         (void)restore_sleep_security_flag(monitor);
@@ -1047,8 +1021,14 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
                    monitor->resume_mount_count, (unsigned long long)count);
         monitor->early_resume_failed = 1;
     }
-    if(monitor->early_resume_failed ||
-       (monitor->early_resume_armed && restore_resume_contexts(monitor)))
+    int restore_ctx_failed = 0;
+    if(!monitor->early_resume_failed && monitor->early_resume_armed)
+    {
+        kstuff_krw_lock();
+        restore_ctx_failed = restore_resume_contexts(monitor);
+        kstuff_krw_unlock();
+    }
+    if(monitor->early_resume_failed || restore_ctx_failed)
     {
         monitor->early_resume_failed = 1;
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
@@ -1126,7 +1106,14 @@ static void *power_monitor_main(void *arg)
             else if(system_state_allows_fpkg(system_state(pattern)))
             {
                 int result = fpkg_manager_resume(monitor);
-                if(result == 0 && resume_original_fpkg_workers(monitor))
+                int worker_restore_failed = 0;
+                if(result == 0)
+                {
+                    kstuff_krw_lock();
+                    worker_restore_failed = resume_original_fpkg_workers(monitor);
+                    kstuff_krw_unlock();
+                }
+                if(result == 0 && worker_restore_failed)
                 {
                     klog_printf("kstuff-ng: fpkg-resume: original FPKG worker restore failed\n");
                     (void)fpkg_manager_suspend();
@@ -1229,8 +1216,10 @@ int fpkg_manager_start_power_monitor(void)
 
     if(g_power_monitor_started)
         return 0;
-    g_power_monitor.validation_required = 0;
-    g_power_monitor.gate_closed = 0;
+    /* Core is live, but A53 has not been patched yet. The monitor validates
+     * the initial installation before it can open FPKG readiness. */
+    g_power_monitor.validation_required = 1;
+    g_power_monitor.gate_closed = 1;
     g_power_monitor.await_resume_request = 0;
     g_power_monitor.completion_bits = 0;
     clear_resume_shadow_state(&g_power_monitor);
@@ -1247,7 +1236,16 @@ int fpkg_manager_start_power_monitor(void)
         if(!system_state_allows_fpkg(system_state(pattern)))
             power_monitor_fail_closed(&g_power_monitor, 1);
     }
-    (void)fpkg_manager_publish_initial_state();
+    if(publish_ready(0))
+    {
+        if(g_power_monitor.event_flag >= 0)
+        {
+            sceKernelCloseEventFlag(g_power_monitor.event_flag);
+            g_power_monitor.event_flag = -1;
+        }
+        notify("FPKG readiness could not be closed. FPKG is disabled.");
+        return -1;
+    }
     if(pthread_create(&g_power_monitor_thread, NULL, power_monitor_main,
                       &g_power_monitor) != 0)
     {

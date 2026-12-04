@@ -88,7 +88,7 @@ static int write_install(void *context,
     for (unsigned cycle = 1; cycle <= max_cycles; ++cycle) {
         if (cycle > 1)
             sleep(FPKG_BOOTSTRAP_RETRY_DELAY_SECONDS);
-        /* Upload through lane0 and publish the handler through lane1. Only
+        /* Upload the worker and publish the handler through lane0. Only
          * two confirmed stock responses permit repeating these writes. */
         if (a53_transport_write_memory_on_core(
                 A53_CORE_LANE0, profile->worker_pa, worker,
@@ -97,9 +97,9 @@ static int write_install(void *context,
             goto out;
         }
         if (a53_transport_write_memory_on_core(
-                A53_CORE_LANE1, profile->backtrace_pointer_pa,
+                A53_CORE_LANE0, profile->backtrace_pointer_pa,
                 &profile->worker_va, sizeof(profile->worker_va)) != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] A53 GET_BACKTRACE WRITE_MEMORY lane1 failed; reboot required\n");
+            klog_printf("kstuff-ng: fpkg: [!] A53 GET_BACKTRACE WRITE_MEMORY lane0 failed; reboot required\n");
             goto out;
         }
         struct fpkg_bootstrap_worker_result reply = {0};
@@ -140,6 +140,7 @@ static int write_install(void *context,
         if (attempt > 1U)
             klog_printf("kstuff-ng: fpkg: GET_BACKTRACE worker confirmed on attempt %u (cycle %u/%u, lane%d)\n",
                         attempt, cycle, max_cycles, executed_lane);
+        fpkg_bootstrap_record_success(cycle, executed_lane);
         result = FPKG_PATCH_SUCCESS;
         break;
     }
