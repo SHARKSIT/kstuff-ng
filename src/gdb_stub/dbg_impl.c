@@ -125,6 +125,8 @@ static int start_packet(pkt_opaque o)
 
 static int pkt_puts(pkt_opaque o, const unsigned char* s, int l)
 {
+    if(l < 0)
+        return -1;
     const unsigned char* cur = s;
     int ll = l;
     while(ll)
@@ -162,6 +164,12 @@ static int start_packet(pkt_opaque o)
     if(!pkt_cap)
     {
         pkt_buf = mmap(NULL, PAGE_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if(pkt_buf == MAP_FAILED)
+        {
+            pkt_buf = NULL;
+            pkt_len = 0;
+            return -1;
+        }
         pkt_cap = PAGE_SIZE;
     }
     pkt_buf[0] = '$';
@@ -172,12 +180,31 @@ static int start_packet(pkt_opaque o)
 
 static int pkt_puts(pkt_opaque o, const unsigned char* s, int l)
 {
+    if(l < 0 || !pkt_len || !pkt_cap ||
+       (size_t)l > (size_t)-1 - pkt_len)
+    {
+        pkt_len = 0;
+        return -1;
+    }
+    size_t needed = pkt_len + (size_t)l;
     size_t pkt_cap_2 = pkt_cap;
-    while(pkt_len + l > pkt_cap_2)
+    while(needed > pkt_cap_2)
+    {
+        if(pkt_cap_2 > (size_t)-1 / 2)
+        {
+            pkt_len = 0;
+            return -1;
+        }
         pkt_cap_2 <<= 1;
+    }
     if(pkt_cap_2 != pkt_cap)
     {
         unsigned char* pkt_buf_2 = mmap(NULL, pkt_cap_2, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if(pkt_buf_2 == MAP_FAILED)
+        {
+            pkt_len = 0;
+            return -1;
+        }
         for(size_t i = 0; i < pkt_len; i++)
             pkt_buf_2[i] = pkt_buf[i];
         munmap(pkt_buf, pkt_cap);
@@ -194,6 +221,8 @@ static int pkt_puts(pkt_opaque o, const unsigned char* s, int l)
 
 static int end_packet(pkt_opaque o)
 {
+    if(!pkt_len)
+        return -1;
     unsigned char c[3] = {'#', int2hex(o[0] >> 4), int2hex(o[0] & 15)};
     if(pkt_puts(o, c, 3))
         return -1;
@@ -879,11 +908,26 @@ static int dbg_thread_create(long* p_tid, void* _2, void* f, void* arg)
     static char* tls;
     if(!stack)
         stack = mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if(stack == MAP_FAILED)
+    {
+        stack = NULL;
+        return -1;
+    }
     if(!stack2)
         stack2 = mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if(stack2 == MAP_FAILED)
+    {
+        stack2 = NULL;
+        return -1;
+    }
     if(!tls)
     {
         tls = mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if(tls == MAP_FAILED)
+        {
+            tls = NULL;
+            return -1;
+        }
         *(uint64_t*)(tls+16) = (uint64_t)tls;
     }
     struct thr_param param = {

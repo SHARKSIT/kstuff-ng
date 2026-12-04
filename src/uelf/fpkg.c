@@ -209,6 +209,34 @@ static int dmem_ranges_overlap(uint64_t first, uint64_t first_size,
     return first < second + second_size && second < first + first_size;
 }
 
+static int copy_legacy_eekpfs(uint8_t out[256], uint64_t sg_pa)
+{
+    /* verifySuperBlock receives a kernel-built scatter/gather descriptor.
+     * The 256-byte EEKPFS input spans at most two 16 KiB pages. */
+    if(!is_dmem_range(sg_pa, 20))
+        return 0;
+    uint64_t total_size;
+    uint32_t segments;
+    memcpy(&total_size, DMEM + sg_pa + 8, sizeof(total_size));
+    memcpy(&segments, DMEM + sg_pa + 16, sizeof(segments));
+    if(total_size != 256 || !segments || segments > 2
+    || !is_dmem_range(sg_pa, 32 + 16 * (uint64_t)segments))
+        return 0;
+
+    uint64_t copied = 0;
+    for(uint32_t i = 0; i < segments; i++)
+    {
+        uint64_t pa, size;
+        memcpy(&pa, DMEM + sg_pa + 32 + 16 * i, sizeof(pa));
+        memcpy(&size, DMEM + sg_pa + 40 + 16 * i, sizeof(size));
+        if(!size || size > 256 - copied || !is_dmem_range(pa, size))
+            return 0;
+        memcpy(out + copied, DMEM + pa, size);
+        copied += size;
+    }
+    return copied == 256;
+}
+
 static uint16_t load_u16_unaligned(const uint8_t* p)
 {
     uint16_t value;
@@ -1704,10 +1732,9 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
         if(is_fpkg_verify_image)
             return 0;
 
-        uint64_t p_eekpfs = 0;
-        memcpy(&p_eekpfs, DMEM+req[2]+32, 8);
         uint8_t eekpfs[256] = {0};
-        memcpy(eekpfs, DMEM+p_eekpfs, 256);
+        if(!copy_legacy_eekpfs(eekpfs, req[2]))
+            return 0;
         uint8_t crypt_seed[16];
         memcpy(crypt_seed, DMEM+req[3]+0x370, 16);
         uint8_t ek[32] = {}, sk[32] = {};

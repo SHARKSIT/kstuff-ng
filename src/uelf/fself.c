@@ -94,6 +94,11 @@ static int parse_header_fself(uint64_t header, uint32_t size, struct fself_heade
     uint64_t header_end = header + size;
     uint16_t n_entries;
     memset(info, 0, sizeof(*info));
+    if(header_end < header)
+    {
+        METRIC_INC(fself_header_parse_failures);
+        return 0;
+    }
     if(copy_from_kernel_buffer(&n_entries, header, header_end, 24, sizeof(n_entries)))
     {
         METRIC_INC(fself_header_parse_failures);
@@ -110,7 +115,14 @@ static int parse_header_fself(uint64_t header, uint32_t size, struct fself_heade
     info->is_ps4 = (uint8_t)elf[1] < 2;
     uint64_t e_phoff = elf[4];
     uint16_t e_phnum = elf[7];
-    uint64_t ex_offset = elf_offset + e_phoff + 56 * e_phnum;
+    uint64_t ph_size = 56ull * e_phnum;
+    if(elf_offset > size || e_phoff > size - elf_offset
+    || ph_size > size - elf_offset - e_phoff)
+    {
+        METRIC_INC(fself_header_parse_failures);
+        return 0;
+    }
+    uint64_t ex_offset = elf_offset + e_phoff + ph_size;
     ex_offset = ((ex_offset - 1) | 15) + 1;
     uint64_t ex[4];
     if(copy_from_kernel_buffer(ex, header, header_end, ex_offset, sizeof(ex)))

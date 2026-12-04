@@ -87,6 +87,21 @@ static void kmemzero(void* dst, size_t sz)
     }
 }
 
+static void copyin_chunks_or_die(uint64_t dst, const void* src,
+                                 size_t size, size_t chunk_size)
+{
+    const char* bytes = src;
+    while(size)
+    {
+        size_t chunk = size < chunk_size ? size : chunk_size;
+        if(copyin(dst, bytes, chunk) != (ssize_t)chunk)
+            die();
+        dst += chunk;
+        bytes += chunk;
+        size -= chunk;
+    }
+}
+
 #define kmalloc my_kmalloc
 
 static uint64_t mem_blocks[8];
@@ -106,8 +121,16 @@ static void kmalloc_add_block(size_t min_size)
     {
         if(mem_blocks[i] || mem_blocks[i+1])
             continue;
-        while(!mem_blocks[i])
+        /* The kernel allocator uses M_NOWAIT. Do not spin forever if memory
+         * pressure prevents this pool from being allocated. */
+        for(int attempt = 0; attempt < 32 && !mem_blocks[i]; attempt++)
+        {
             mem_blocks[i] = r0gdb_kmalloc(block_size);
+            if(!mem_blocks[i])
+                usleep(1000);
+        }
+        if(!mem_blocks[i])
+            die();
         mem_blocks[i+1] = mem_blocks[i] + block_size;
         return;
     }
@@ -1693,12 +1716,14 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t comparison_table_base = (uint64_t)kmalloc(131072);
     uint64_t comparison_table = ((comparison_table_base - 1) | 65535) + 1;
     uint8_t* comparison_table_data = mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if(comparison_table_data == MAP_FAILED)
+        die();
     for(size_t i = 0; i < 256; i++)
         for(size_t j = 0; j < 256; j++)
             comparison_table_data[256*i+j] = 8*(1+(i>j)-(i<j));
     //trying to copyin the whole 64k at once hangs here for some reason
-    for(size_t i = 0; i < 256; i++)
-        copyin(comparison_table+256*i, comparison_table_data+256*i, 256);
+    copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 256);
+    munmap(comparison_table_data, 65536);
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
         shared_area_kernel = comparison_table - SHARED_AREA_SIZE;
@@ -1909,8 +1934,9 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     if (ps4_sv_table == MAP_FAILED || ps5_sv_table == MAP_FAILED || shellcore_ps5_sv_table == MAP_FAILED)
         die();
 
-    copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size);
-    copyout(ps5_sv_table, offsets.sysents, ps5_sv_table_size);
+    if(copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size) != ps4_sv_table_size ||
+       copyout(ps5_sv_table, offsets.sysents, ps5_sv_table_size) != ps5_sv_table_size)
+        die();
     
     for (int i = 0; i < num_syscalls_to_hook_for_ps4; i++)
     {
@@ -1936,27 +1962,33 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t fake_shellcore_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
 
     // this locks up if copied in 1 go
-    for (int i = 0; i < ps4_sv_table_size; i += 0x1000)
-        copyin(fake_ps4_sv_table + i, ps4_sv_table + i, (i + 0x1000 > ps4_sv_table_size) ? (ps4_sv_table_size - i) : 0x1000);
+    copyin_chunks_or_die(fake_ps4_sv_table, ps4_sv_table,
+                         ps4_sv_table_size, 0x1000);
+    copyin_chunks_or_die(fake_ps5_sv_table, ps5_sv_table,
+                         ps5_sv_table_size, 0x1000);
+    copyin_chunks_or_die(fake_shellcore_ps5_sv_table, shellcore_ps5_sv_table,
+                         ps5_sv_table_size, 0x1000);
 
-    for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
-        copyin(fake_ps5_sv_table + i, ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
+    munmap(ps4_sv_table, ps4_sv_table_size);
+    munmap(ps5_sv_table, ps5_sv_table_size);
+    munmap(shellcore_ps5_sv_table, ps5_sv_table_size);
 
-    for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
-        copyin(fake_shellcore_ps5_sv_table + i, shellcore_ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
-
-    copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8);
-    copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8);
+    if(copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8) != 8 ||
+       copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8) != 8)
+        die();
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
     if (fake_shellcore_sysentvec == MAP_FAILED)
         die();
 
-    copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500);
+    if(copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500) != 0x500)
+        die();
     *((uint64_t*)(fake_shellcore_sysentvec + sv_table)) = fake_shellcore_ps5_sv_table;
 
     uint64_t fake_sysentvec_for_shellcore = (uint64_t)kmalloc(0x500);
-    copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500);
+    if(copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500) != 0x500)
+        die();
+    munmap(fake_shellcore_sysentvec, 0x500);
 
     int shellcore_pid = find_proc("SceShellCore");
     if (shellcore_pid <= 0)
@@ -1966,7 +1998,8 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     if (!shellcore_proc)
         die();
 
-    copyin(shellcore_proc + offsets.p_sysent, &fake_sysentvec_for_shellcore, 8);
+    if(copyin(shellcore_proc + offsets.p_sysent, &fake_sysentvec_for_shellcore, 8) != 8)
+        die();
 #else
     copyin(offsets.sysentvec + 14, &(const uint16_t[1]){0xdeb7}, 2); //native sysentvec
     copyin(offsets.sysentvec_ps4 + 14, &(const uint16_t[1]){0xdeb7}, 2); //ps4 sysentvec
